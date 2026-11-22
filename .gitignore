@@ -1,0 +1,23 @@
+# Binaries
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+/env-guard
+/bin/
+/dist/
+
+# Test & coverage artifacts
+*.test
+*.out
+coverage.html
+
+# Real local .env files (keep .env.example and .env.sample tracked)
+.env
+.env.local
+.env.*.local
+
+# OS metadata
+.DS_Store
+Thumbs.db

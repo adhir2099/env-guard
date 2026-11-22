@@ -1,0 +1,167 @@
+package reporter
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+
+	"github.com/adhir2099/env-guard/internal/auditor"
+	"github.com/adhir2099/env-guard/internal/scanner"
+)
+
+const Version = "1.0.0"
+
+const (
+	cReset  = "\033[0m"
+	cBold   = "\033[1m"
+	cRed    = "\033[31m"
+	cGreen  = "\033[32m"
+	cYellow = "\033[33m"
+	cCyan   = "\033[36m"
+	cGray   = "\033[90m"
+)
+
+// Format controls how audit and scan reports are rendered.
+type Format string
+
+const (
+	FormatText   Format = "text"
+	FormatJSON   Format = "json"
+	FormatGitHub Format = "github"
+)
+
+// PrintAuditReport writes an auditor.Report to w in the requested Format.
+func PrintAuditReport(w io.Writer, rep *auditor.Report, format Format, noColor bool) error {
+	switch format {
+	case FormatJSON:
+		enc := json.NewEncoder(w)
+		enc.SetIndent("", "  ")
+		return enc.Encode(rep)
+
+	case FormatGitHub:
+		for _, iss := range rep.Issues {
+			level := "warning"
+			if iss.Severity == auditor.SeverityError {
+				level = "error"
+			}
+			if iss.Line > 0 {
+				fmt.Fprintf(w, "::%s file=%s,line=%d,title=%s::%s\n",
+					level, iss.File, iss.Line, iss.Code, iss.Message)
+			} else {
+				fmt.Fprintf(w, "::%s file=%s,title=%s::%s\n",
+					level, iss.File, iss.Code, iss.Message)
+			}
+		}
+		return nil
+
+	case FormatText:
+		fallthrough
+	default:
+		col := func(c string) string {
+			if noColor {
+				return ""
+			}
+			return c
+		}
+
+		fmt.Fprintf(w, "\n  %s%s🛡️  env-guard v%s%s — Environment & Secret Config Auditor\n",
+			col(cBold), col(cCyan), Version, col(cReset))
+		fmt.Fprintf(w, "  %s──────────────────────────────────────────────────────────%s\n",
+			col(cGray), col(cReset))
+		fmt.Fprintf(w, "  %sSchema:%s  %s (%d keys)\n", col(cBold), col(cReset), rep.SchemaPath, rep.SchemaKeys)
+		fmt.Fprintf(w, "  %sTarget:%s  %s (%d keys)\n\n", col(cBold), col(cReset), rep.EnvPath, rep.EnvKeys)
+
+		if len(rep.Issues) == 0 {
+			fmt.Fprintf(w, "  %s%s✓ PASS:%s All environment variables match schema and zero leaked secrets found.\n\n",
+				col(cBold), col(cGreen), col(cReset))
+			return nil
+		}
+
+		for _, iss := range rep.Issues {
+			badge := fmt.Sprintf("%s[WARN]%s ", col(cYellow), col(cReset))
+			if iss.Severity == auditor.SeverityError {
+				badge = fmt.Sprintf("%s[ERROR]%s", col(cRed), col(cReset))
+			}
+			loc := iss.File
+			if iss.Line > 0 {
+				loc = fmt.Sprintf("%s:%d", iss.File, iss.Line)
+			}
+			fmt.Fprintf(w, "  %s %s%-22s%s %s(%s)%s\n",
+				badge, col(cBold), iss.Code, col(cReset), col(cGray), loc, col(cReset))
+			fmt.Fprintf(w, "          %s\n", iss.Message)
+		}
+
+		fmt.Println()
+		if rep.Passed {
+			fmt.Fprintf(w, "  %s%s✓ PASSED WITH WARNINGS:%s 0 errors, %d warning(s)\n\n",
+				col(cBold), col(cYellow), col(cReset), rep.WarningCount)
+		} else {
+			fmt.Fprintf(w, "  %s%s✗ AUDIT FAILED:%s %d error(s), %d warning(s)\n\n",
+				col(cBold), col(cRed), col(cReset), rep.ErrorCount, rep.WarningCount)
+		}
+		return nil
+	}
+}
+
+// PrintScanFindings writes secret scan results to w in the requested Format.
+func PrintScanFindings(w io.Writer, filesScanned int, findings []scanner.Finding, format Format, noColor bool) error {
+	switch format {
+	case FormatJSON:
+		payload := struct {
+			FilesScanned int               `json:"filesScanned"`
+			Findings     []scanner.Finding `json:"findings"`
+			Passed       bool              `json:"passed"`
+		}{
+			FilesScanned: filesScanned,
+			Findings:     findings,
+			Passed:       len(findings) == 0,
+		}
+		enc := json.NewEncoder(w)
+		enc.SetIndent("", "  ")
+		return enc.Encode(payload)
+
+	case FormatGitHub:
+		for _, f := range findings {
+			level := "error"
+			if f.Severity == "WARN" {
+				level = "warning"
+			}
+			fmt.Fprintf(w, "::%s file=%s,line=%d,title=%s::%s (%s=%s)\n",
+				level, f.File, f.Line, f.RuleID, f.Description, f.Key, f.MaskedValue)
+		}
+		return nil
+
+	default:
+		col := func(c string) string {
+			if noColor {
+				return ""
+			}
+			return c
+		}
+
+		fmt.Fprintf(w, "\n  %s%s🔍 env-guard Secret Scanner%s (scanned %d file(s))\n",
+			col(cBold), col(cCyan), col(cReset), filesScanned)
+		fmt.Fprintf(w, "  %s──────────────────────────────────────────────────────────%s\n",
+			col(cGray), col(cReset))
+
+		if len(findings) == 0 {
+			fmt.Fprintf(w, "  %s%s✓ CLEAN:%s No hardcoded secrets or high-entropy credentials detected.\n\n",
+				col(cBold), col(cGreen), col(cReset))
+			return nil
+		}
+
+		for _, f := range findings {
+			badge := fmt.Sprintf("%s[LEAK]%s ", col(cRed), col(cReset))
+			if f.Severity == "WARN" {
+				badge = fmt.Sprintf("%s[WARN]%s ", col(cYellow), col(cReset))
+			}
+			fmt.Fprintf(w, "  %s %s%-24s%s %s%s:%d%s\n",
+				badge, col(cBold), f.RuleID, col(cReset), col(cGray), f.File, f.Line, col(cReset))
+			fmt.Fprintf(w, "          %s -> %s=%s (entropy: %.2f)\n",
+				f.Description, f.Key, f.MaskedValue, f.Entropy)
+		}
+		fmt.Fprintf(w, "\n  %s%s✗ DETECTED %d SECRET LEAK(S)%s\n\n",
+			col(cBold), col(cRed), len(findings), col(cReset))
+		return nil
+	}
+}
