@@ -9,7 +9,8 @@ import (
 	"github.com/adhir2099/env-guard/internal/scanner"
 )
 
-const Version = "1.0.0"
+// Version is the CLI version string; overridden at build time by GoReleaser ldflags.
+var Version = "1.0.1"
 
 const (
 	cReset  = "\033[0m"

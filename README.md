@@ -11,7 +11,7 @@
 `env-guard` compares your local `.env` against `.env.example`, catches missing or undocumented variables, validates value types (`port`, `url`, `bool`, `int`, `enum`), detects accidentally committed API keys & high-entropy secrets, and verifies `.gitignore` protection—in under **2 milliseconds**.
 
 ```text
-  env-guard v1.0.0 — Environment & Secret Config Auditor
+  env-guard v1.0.1 — Environment & Secret Config Auditor
   ──────────────────────────────────────────────────────────
   Schema:  .env.example (9 keys)
   Target:  .env (8 keys)

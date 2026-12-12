@@ -20,7 +20,7 @@ builds:
       - amd64
       - arm64
     ldflags:
-      - -s -w
+      - -s -w -X github.com/adhir2099/env-guard/internal/reporter.Version={{.Version}}
 
 archives:
   - id: default
