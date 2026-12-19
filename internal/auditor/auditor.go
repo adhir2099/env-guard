@@ -6,6 +6,7 @@ import (
 	"net/mail"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -37,23 +38,42 @@ type Options struct {
 	EnvPath        string
 	SchemaPath     string
 	GitignorePath  string
-	Strict         bool // Treat warnings (like extra undocumented keys or missing .gitignore) as errors
-	AllowEmpty     bool // Allow empty values for keys not explicitly marked @required
-	CheckGitignore bool // Verify .env is listed in .gitignore
-	ScanSecrets    bool // Scan schema (.env.example) for accidentally hardcoded secrets
+	Strict         bool     // Treat warnings (like extra undocumented keys or missing .gitignore) as errors
+	AllowEmpty     bool     // Allow empty values for keys not explicitly marked @required
+	CheckGitignore bool     // Verify .env is listed in .gitignore
+	ScanSecrets    bool     // Scan schema (.env.example) for accidentally hardcoded secrets
+	IgnoreKeys     []string // Variable names excluded from audit and secret checks
+}
+
+// SyncOptions configures SyncMissingToEnvWithOptions.
+type SyncOptions struct {
+	IncludeOptional bool // Also append keys marked @optional in the schema
 }
 
 // Report contains all findings and summary statistics of an Audit.
 type Report struct {
-	EnvPath       string          `json:"envPath"`
-	SchemaPath    string          `json:"schemaPath"`
-	SchemaKeys    int             `json:"schemaKeys"`
-	EnvKeys       int             `json:"envKeys"`
-	Issues        []Issue         `json:"issues"`
-	SecretLeaks   []scanner.Finding `json:"secretLeaks,omitempty"`
-	ErrorCount    int             `json:"errorCount"`
-	WarningCount  int             `json:"warningCount"`
-	Passed        bool            `json:"passed"`
+	EnvPath      string            `json:"envPath"`
+	SchemaPath   string            `json:"schemaPath"`
+	SchemaKeys   int               `json:"schemaKeys"`
+	EnvKeys      int               `json:"envKeys"`
+	Issues       []Issue           `json:"issues"`
+	SecretLeaks  []scanner.Finding `json:"secretLeaks,omitempty"`
+	ErrorCount   int               `json:"errorCount"`
+	WarningCount int               `json:"warningCount"`
+	Passed       bool              `json:"passed"`
+}
+
+func makeIgnoreSet(keys []string) map[string]bool {
+	if len(keys) == 0 {
+		return nil
+	}
+	set := make(map[string]bool, len(keys))
+	for _, k := range keys {
+		if trimmed := strings.TrimSpace(k); trimmed != "" {
+			set[trimmed] = true
+		}
+	}
+	return set
 }
 
 // Audit compares EnvPath against SchemaPath, validates types, checks .gitignore, and scans for leaked secrets.
@@ -64,6 +84,8 @@ func Audit(opts Options) (*Report, error) {
 	if opts.EnvPath == "" {
 		opts.EnvPath = ".env"
 	}
+
+	ignoredKeys := makeIgnoreSet(opts.IgnoreKeys)
 
 	schemaDoc, err := dotenv.ParseFile(opts.SchemaPath)
 	if err != nil {
@@ -83,13 +105,16 @@ func Audit(opts Options) (*Report, error) {
 			fmt.Sprintf("Invalid syntax in schema: %s (%q)", syn.Reason, syn.Content))
 	}
 	for _, dup := range schemaDoc.Duplicates {
+		if ignoredKeys[dup.Key] {
+			continue
+		}
 		report.addIssue(SeverityWarn, "DUPLICATE_KEY", schemaDoc.Path, dup.Line, dup.Key,
 			fmt.Sprintf("Duplicate key %q in %s (first defined on line %d)", dup.Key, schemaDoc.Path, dup.FirstLine))
 	}
 
 	// 2. Scan schema (.env.example) for accidentally committed secrets
 	if opts.ScanSecrets {
-		leaks := scanner.ScanDocument(schemaDoc)
+		leaks := scanner.ScanDocumentWithOptions(schemaDoc, ignoredKeys)
 		report.SecretLeaks = append(report.SecretLeaks, leaks...)
 		for _, lk := range leaks {
 			sev := SeverityError
@@ -120,6 +145,9 @@ func Audit(opts Options) (*Report, error) {
 			fmt.Sprintf("Invalid syntax: %s (%q)", syn.Reason, syn.Content))
 	}
 	for _, dup := range envDoc.Duplicates {
+		if ignoredKeys[dup.Key] {
+			continue
+		}
 		report.addIssue(SeverityWarn, "DUPLICATE_KEY", envDoc.Path, dup.Line, dup.Key,
 			fmt.Sprintf("Duplicate key %q (first defined on line %d)", dup.Key, dup.FirstLine))
 	}
@@ -132,10 +160,21 @@ func Audit(opts Options) (*Report, error) {
 		}
 		seenSchemaKeys[schemaEntry.Key] = true
 
+		if schemaEntry.Ignored || ignoredKeys[schemaEntry.Key] {
+			continue
+		}
+
 		envEntry, exists := envDoc.ByKey[schemaEntry.Key]
 		if !exists {
+			if schemaEntry.Optional {
+				continue
+			}
 			report.addIssue(SeverityError, "MISSING_KEY", envDoc.Path, schemaEntry.Line, schemaEntry.Key,
 				fmt.Sprintf("Missing variable %q (defined in %s:%d)", schemaEntry.Key, schemaDoc.Path, schemaEntry.Line))
+			continue
+		}
+
+		if envEntry.Ignored {
 			continue
 		}
 
@@ -171,21 +210,25 @@ func Audit(opts Options) (*Report, error) {
 			continue
 		}
 		seenEnvKeys[envEntry.Key] = true
+		if envEntry.Ignored || ignoredKeys[envEntry.Key] {
+			continue
+		}
 		if _, inSchema := schemaDoc.ByKey[envEntry.Key]; !inSchema {
 			report.addIssue(SeverityWarn, "UNDOCUMENTED_KEY", envDoc.Path, envEntry.Line, envEntry.Key,
 				fmt.Sprintf("Variable %q is present in %s:%d but undocumented in %s", envEntry.Key, envDoc.Path, envEntry.Line, schemaDoc.Path))
 		}
 	}
 
-	// 6. Check .gitignore safety
+	// 6. Check .gitignore safety (walking up to repo root when inside a git repo)
 	if opts.CheckGitignore {
-		gitignorePath := opts.GitignorePath
-		if gitignorePath == "" {
-			gitignorePath = filepath.Join(filepath.Dir(opts.EnvPath), ".gitignore")
-		}
-		if covered, exists := isEnvGitignored(gitignorePath, filepath.Base(opts.EnvPath)); exists && !covered {
-			report.addIssue(SeverityWarn, "GITIGNORE_UNPROTECTED", gitignorePath, 0, filepath.Base(opts.EnvPath),
-				fmt.Sprintf("%q is not listed in %s — risk of committing secrets!", filepath.Base(opts.EnvPath), gitignorePath))
+		if covered, checkedPath, shouldWarn := checkGitignoreProtection(opts.EnvPath, opts.GitignorePath); shouldWarn && !covered {
+			if checkedPath == "" {
+				report.addIssue(SeverityWarn, "GITIGNORE_UNPROTECTED", ".gitignore", 0, filepath.Base(opts.EnvPath),
+					fmt.Sprintf("No .gitignore file protects %q in this repository — risk of committing secrets!", filepath.Base(opts.EnvPath)))
+			} else {
+				report.addIssue(SeverityWarn, "GITIGNORE_UNPROTECTED", checkedPath, 0, filepath.Base(opts.EnvPath),
+					fmt.Sprintf("%q is not ignored by %s — risk of committing secrets!", filepath.Base(opts.EnvPath), checkedPath))
+			}
 		}
 	}
 
@@ -303,23 +346,179 @@ func ValidateValueType(val, expectedType string, enumValues []string) string {
 	return ""
 }
 
-func isEnvGitignored(gitignorePath, envFileName string) (covered bool, fileExists bool) {
-	raw, err := os.ReadFile(gitignorePath)
+// checkGitignoreProtection evaluates .gitignore rules (including parent directories up to the
+// Git repo root and `!` negation rules) to determine whether envPath is protected.
+func checkGitignoreProtection(envPath, explicitGitignore string) (covered bool, reportedPath string, shouldWarn bool) {
+	absEnv, err := filepath.Abs(envPath)
 	if err != nil {
-		return false, false
+		absEnv = envPath
 	}
-	lines := strings.Split(string(raw), "\n")
-	for _, line := range lines {
-		t := strings.TrimSpace(line)
-		if t == "" || strings.HasPrefix(t, "#") {
+
+	if explicitGitignore != "" {
+		raw, err := os.ReadFile(explicitGitignore)
+		if err != nil {
+			return false, explicitGitignore, false
+		}
+		absGI, err := filepath.Abs(explicitGitignore)
+		if err != nil {
+			absGI = explicitGitignore
+		}
+		rel, err := filepath.Rel(filepath.Dir(absGI), absEnv)
+		if err != nil || strings.HasPrefix(rel, "..") {
+			rel = filepath.Base(absEnv)
+		}
+		return evalGitignoreRules(string(raw), filepath.ToSlash(rel), false), explicitGitignore, true
+	}
+
+	envDir := filepath.Dir(absEnv)
+	gitRoot := findGitRoot(envDir)
+
+	var giPaths []string
+	if gitRoot != "" {
+		// Walk from envDir up to gitRoot, then reverse so root rules run first and closer rules override.
+		for dir := envDir; ; {
+			candidate := filepath.Join(dir, ".gitignore")
+			if st, err := os.Stat(candidate); err == nil && !st.IsDir() {
+				giPaths = append(giPaths, candidate)
+			}
+			if dir == gitRoot {
+				break
+			}
+			parent := filepath.Dir(dir)
+			if parent == dir {
+				break
+			}
+			dir = parent
+		}
+		// Reverse to root-first order
+		for i, j := 0, len(giPaths)-1; i < j; i, j = i+1, j-1 {
+			giPaths[i], giPaths[j] = giPaths[j], giPaths[i]
+		}
+		if len(giPaths) == 0 {
+			// Inside a Git repo with no .gitignore anywhere up to root
+			return false, "", true
+		}
+	} else {
+		candidate := filepath.Join(envDir, ".gitignore")
+		if st, err := os.Stat(candidate); err == nil && !st.IsDir() {
+			giPaths = []string{candidate}
+		} else {
+			return false, "", false
+		}
+	}
+
+	ignored := false
+	lastGI := giPaths[len(giPaths)-1]
+	for _, gi := range giPaths {
+		raw, err := os.ReadFile(gi)
+		if err != nil {
 			continue
 		}
-		t = strings.TrimPrefix(t, "/")
-		if t == envFileName || t == ".env*" || t == "*.env" {
-			return true, true
+		rel, err := filepath.Rel(filepath.Dir(gi), absEnv)
+		if err != nil || strings.HasPrefix(rel, "..") {
+			rel = filepath.Base(absEnv)
+		}
+		ignored = evalGitignoreRules(string(raw), filepath.ToSlash(rel), ignored)
+	}
+
+	return ignored, lastGI, true
+}
+
+func findGitRoot(startDir string) string {
+	for dir := startDir; ; {
+		if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return ""
+		}
+		dir = parent
+	}
+}
+
+// evalGitignoreRules applies .gitignore lines in order on top of initialState for a slash-separated relative file path.
+func evalGitignoreRules(content, relPath string, initialState bool) bool {
+	ignored := initialState
+	baseName := path.Base(relPath)
+	segments := strings.Split(relPath, "/")
+	dirSegments := segments[:len(segments)-1]
+
+	for _, rawLine := range strings.Split(content, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+
+		negated := false
+		if strings.HasPrefix(line, "!") {
+			negated = true
+			line = strings.TrimPrefix(line, "!")
+			if line == "" {
+				continue
+			}
+		}
+
+		dirOnly := strings.HasSuffix(line, "/")
+		if dirOnly {
+			line = strings.TrimSuffix(line, "/")
+		}
+
+		anchored := strings.HasPrefix(line, "/")
+		line = strings.TrimPrefix(line, "/")
+		if line == "" {
+			continue
+		}
+
+		// Normalize leading "**/" (matches at any depth)
+		anyDepth := false
+		if strings.HasPrefix(line, "**/") {
+			anyDepth = true
+			line = strings.TrimPrefix(line, "**/")
+		}
+
+		matched := false
+		if dirOnly {
+			// Match against ancestor directory prefixes of relPath
+			if !anchored && !strings.Contains(line, "/") {
+				for _, seg := range dirSegments {
+					if ok, _ := path.Match(line, seg); ok {
+						matched = true
+						break
+					}
+				}
+			} else {
+				prefix := ""
+				for _, seg := range dirSegments {
+					if prefix == "" {
+						prefix = seg
+					} else {
+						prefix += "/" + seg
+					}
+					if ok, _ := path.Match(line, prefix); ok {
+						matched = true
+						break
+					}
+				}
+			}
+		} else if anyDepth || (!anchored && !strings.Contains(line, "/")) {
+			if ok, _ := path.Match(line, baseName); ok {
+				matched = true
+			} else if ok, _ := path.Match(line, relPath); ok {
+				matched = true
+			}
+		} else {
+			if ok, _ := path.Match(line, relPath); ok {
+				matched = true
+			}
+		}
+
+		if matched {
+			ignored = !negated
 		}
 	}
-	return false, true
+
+	return ignored
 }
 
 // GenerateExampleFromEnv reads a live .env file and produces a sanitized .env.example string
@@ -343,7 +542,7 @@ func GenerateExampleFromEnv(envPath string) (string, int, error) {
 		seen[e.Key] = true
 		count++
 
-		placeholder := SanitizeValueForExample(e.Key, e.Value)
+		placeholder := dotenv.FormatValue(SanitizeValueForExample(e.Key, e.Value))
 		inferred := InferType(e.Key, e.Value)
 		if inferred != "string" {
 			fmt.Fprintf(&b, "%s=%s # @type=%s\n", e.Key, placeholder, inferred)
@@ -384,8 +583,14 @@ func SanitizeValueForExample(key, val string) string {
 	return v
 }
 
-// SyncMissingToEnv appends any keys present in schemaPath but missing from envPath.
+// SyncMissingToEnv appends required/standard keys present in schemaPath but missing from envPath.
 func SyncMissingToEnv(envPath, schemaPath string) ([]string, error) {
+	return SyncMissingToEnvWithOptions(envPath, schemaPath, SyncOptions{})
+}
+
+// SyncMissingToEnvWithOptions appends keys present in schemaPath but missing from envPath,
+// properly quoting values that contain spaces, '#', quotes, or newlines.
+func SyncMissingToEnvWithOptions(envPath, schemaPath string, opts SyncOptions) ([]string, error) {
 	schemaDoc, err := dotenv.ParseFile(schemaPath)
 	if err != nil {
 		return nil, err
@@ -416,9 +621,12 @@ func SyncMissingToEnv(envPath, schemaPath string) ([]string, error) {
 			continue
 		}
 		seen[e.Key] = true
+		if e.Optional && !opts.IncludeOptional {
+			continue
+		}
 		if _, exists := existingKeys[e.Key]; !exists {
 			added = append(added, e.Key)
-			appendBuf.WriteString(fmt.Sprintf("%s=%s\n", e.Key, e.Value))
+			appendBuf.WriteString(fmt.Sprintf("%s=%s\n", e.Key, dotenv.FormatValue(e.Value)))
 		}
 	}
 

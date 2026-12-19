@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strings"
 
 	"github.com/adhir2099/env-guard/internal/auditor"
 	"github.com/adhir2099/env-guard/internal/scanner"
@@ -45,12 +46,13 @@ func PrintAuditReport(w io.Writer, rep *auditor.Report, format Format, noColor b
 			if iss.Severity == auditor.SeverityError {
 				level = "error"
 			}
+			msg := escapeGitHubCommand(iss.Message)
 			if iss.Line > 0 {
 				fmt.Fprintf(w, "::%s file=%s,line=%d,title=%s::%s\n",
-					level, iss.File, iss.Line, iss.Code, iss.Message)
+					level, iss.File, iss.Line, iss.Code, msg)
 			} else {
 				fmt.Fprintf(w, "::%s file=%s,title=%s::%s\n",
-					level, iss.File, iss.Code, iss.Message)
+					level, iss.File, iss.Code, msg)
 			}
 		}
 		return nil
@@ -92,7 +94,7 @@ func PrintAuditReport(w io.Writer, rep *auditor.Report, format Format, noColor b
 			fmt.Fprintf(w, "          %s\n", iss.Message)
 		}
 
-		fmt.Println()
+		fmt.Fprintln(w)
 		if rep.Passed {
 			fmt.Fprintf(w, "  %s%s✓ PASSED WITH WARNINGS:%s 0 errors, %d warning(s)\n\n",
 				col(cBold), col(cYellow), col(cReset), rep.WarningCount)
@@ -127,8 +129,9 @@ func PrintScanFindings(w io.Writer, filesScanned int, findings []scanner.Finding
 			if f.Severity == "WARN" {
 				level = "warning"
 			}
-			fmt.Fprintf(w, "::%s file=%s,line=%d,title=%s::%s (%s=%s)\n",
-				level, f.File, f.Line, f.RuleID, f.Description, f.Key, f.MaskedValue)
+			msg := escapeGitHubCommand(fmt.Sprintf("%s (%s=%s)", f.Description, f.Key, f.MaskedValue))
+			fmt.Fprintf(w, "::%s file=%s,line=%d,title=%s::%s\n",
+				level, f.File, f.Line, f.RuleID, msg)
 		}
 		return nil
 
@@ -165,4 +168,11 @@ func PrintScanFindings(w io.Writer, filesScanned int, findings []scanner.Finding
 			col(cBold), col(cRed), len(findings), col(cReset))
 		return nil
 	}
+}
+
+func escapeGitHubCommand(s string) string {
+	s = strings.ReplaceAll(s, "%", "%25")
+	s = strings.ReplaceAll(s, "\r", "%0D")
+	s = strings.ReplaceAll(s, "\n", "%0A")
+	return s
 }

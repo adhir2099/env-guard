@@ -24,7 +24,7 @@ func TestPrintAuditReportFormats(t *testing.T) {
 				File:     ".env",
 				Line:     12,
 				Key:      "DATABASE_URL",
-				Message:  "Missing variable \"DATABASE_URL\"",
+				Message:  "Missing variable \"DATABASE_URL\"\nCheck 100% of required keys",
 			},
 			{
 				Severity: auditor.SeverityWarn,
@@ -42,8 +42,8 @@ func TestPrintAuditReportFormats(t *testing.T) {
 		t.Fatal(err)
 	}
 	ghOut := buf.String()
-	if !strings.Contains(ghOut, "::error file=.env,line=12,title=MISSING_KEY::") {
-		t.Errorf("unexpected github format output:\n%s", ghOut)
+	if !strings.Contains(ghOut, "::error file=.env,line=12,title=MISSING_KEY::Missing variable \"DATABASE_URL\"%0ACheck 100%25 of required keys") {
+		t.Errorf("unexpected github format output (expected escaped newline and percent):\n%s", ghOut)
 	}
 
 	buf.Reset()
@@ -58,7 +58,11 @@ func TestPrintAuditReportFormats(t *testing.T) {
 	if err := PrintAuditReport(&buf, rep, FormatText, true); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(buf.String(), "AUDIT FAILED: 1 error(s), 1 warning(s)") {
-		t.Errorf("unexpected text output:\n%s", buf.String())
+	textOut := buf.String()
+	if !strings.Contains(textOut, "AUDIT FAILED: 1 error(s), 1 warning(s)") {
+		t.Errorf("unexpected text output:\n%s", textOut)
+	}
+	if !strings.Contains(textOut, "\n\n  ✗ AUDIT FAILED:") {
+		t.Errorf("expected blank separator line written to io.Writer, got:\n%s", textOut)
 	}
 }
