@@ -16,8 +16,24 @@ import (
 	"github.com/adhir2099/env-guard/internal/scanner"
 )
 
-// ErrAuditFailed is returned when an audit or secret scan detects errors (exits with code 1).
+// ErrAuditFailed is returned when an audit, secret scan, or strict diff detects failures (exits with code 1).
 var ErrAuditFailed = errors.New("audit failed")
+
+// stringSliceFlag allows repeatable or comma-separated flag values (e.g. --ignore-key A,B --ignore-key C).
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string {
+	return strings.Join(*s, ",")
+}
+
+func (s *stringSliceFlag) Set(val string) error {
+	for _, part := range strings.Split(val, ",") {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			*s = append(*s, trimmed)
+		}
+	}
+	return nil
+}
 
 func main() {
 	if err := execute(os.Args[1:], os.Stdout); err != nil {
@@ -44,6 +60,8 @@ func execute(args []string, out io.Writer) error {
 		return runCheck(args[1:], out)
 	case "scan":
 		return runScan(args[1:], out)
+	case "diff":
+		return runDiff(args[1:], out)
 	case "sync":
 		return runSync(args[1:], out)
 	case "mask":
@@ -65,6 +83,7 @@ func runCheck(args []string, out io.Writer) error {
 	}
 	var formatStr string
 	var noColor bool
+	var ignoreKeys stringSliceFlag
 
 	fs.StringVar(&opts.EnvPath, "e", opts.EnvPath, "Path to target .env file")
 	fs.StringVar(&opts.EnvPath, "env", opts.EnvPath, "Path to target .env file")
@@ -75,6 +94,7 @@ func runCheck(args []string, out io.Writer) error {
 	fs.BoolVar(&opts.AllowEmpty, "allow-empty", false, "Allow empty values unless marked @required")
 	fs.BoolVar(&opts.CheckGitignore, "gitignore", true, "Verify .env is listed in .gitignore")
 	fs.BoolVar(&opts.ScanSecrets, "scan-secrets", true, "Scan schema file for accidentally committed secrets")
+	fs.Var(&ignoreKeys, "ignore-key", "Ignore specific variable name(s) (repeatable or comma-separated)")
 	fs.StringVar(&formatStr, "f", "text", "Output format: text, json, github")
 	fs.StringVar(&formatStr, "format", "text", "Output format: text, json, github")
 	fs.BoolVar(&noColor, "no-color", false, "Disable ANSI color output")
@@ -82,6 +102,7 @@ func runCheck(args []string, out io.Writer) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	opts.IgnoreKeys = ignoreKeys
 
 	rep, err := auditor.Audit(opts)
 	if err != nil {
@@ -103,29 +124,22 @@ func runScan(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("scan", flag.ContinueOnError)
 	var formatStr string
 	var noColor bool
+	var ignoreKeys stringSliceFlag
 	fs.StringVar(&formatStr, "f", "text", "Output format: text, json, github")
 	fs.StringVar(&formatStr, "format", "text", "Output format: text, json, github")
+	fs.Var(&ignoreKeys, "ignore-key", "Ignore specific variable name(s) (repeatable or comma-separated)")
 	fs.BoolVar(&noColor, "no-color", false, "Disable ANSI color output")
 
-	var flagArgs []string
-	var target string
-	for i := 0; i < len(args); i++ {
-		if !strings.HasPrefix(args[i], "-") && target == "" {
-			target = args[i]
-			continue
-		}
-		flagArgs = append(flagArgs, args[i])
-		if (args[i] == "-f" || args[i] == "--format") && i+1 < len(args) {
-			i++
-			flagArgs = append(flagArgs, args[i])
-		}
-	}
+	flagArgs, positionals := splitFlagsAndPositionals(args, map[string]bool{
+		"f": true, "format": true, "ignore-key": true,
+	})
 
 	if err := fs.Parse(flagArgs); err != nil {
 		return err
 	}
-	if target == "" {
-		target = "."
+	target := "."
+	if len(positionals) > 0 {
+		target = positionals[0]
 	}
 
 	files, err := discoverEnvTemplates(target)
@@ -136,13 +150,18 @@ func runScan(args []string, out io.Writer) error {
 		return fmt.Errorf("no env files found to scan in %q", target)
 	}
 
+	ignoredSet := make(map[string]bool, len(ignoreKeys))
+	for _, k := range ignoreKeys {
+		ignoredSet[k] = true
+	}
+
 	var allFindings []scanner.Finding
 	for _, path := range files {
 		doc, err := dotenv.ParseFile(path)
 		if err != nil {
 			return err
 		}
-		allFindings = append(allFindings, scanner.ScanDocument(doc)...)
+		allFindings = append(allFindings, scanner.ScanDocumentWithOptions(doc, ignoredSet)...)
 	}
 
 	fmtType := reporter.Format(strings.ToLower(formatStr))
@@ -158,14 +177,61 @@ func runScan(args []string, out io.Writer) error {
 	return nil
 }
 
+func runDiff(args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("diff", flag.ContinueOnError)
+	var formatStr string
+	var showValues bool
+	var failOnDiff bool
+	var noColor bool
+	var ignoreKeys stringSliceFlag
+
+	fs.StringVar(&formatStr, "f", "text", "Output format: text, json, github")
+	fs.StringVar(&formatStr, "format", "text", "Output format: text, json, github")
+	fs.BoolVar(&showValues, "show-values", false, "Show unmasked secret values in diff output")
+	fs.BoolVar(&failOnDiff, "fail-on-diff", false, "Exit with code 1 if any differences are detected")
+	fs.Var(&ignoreKeys, "ignore-key", "Ignore specific variable name(s) (repeatable or comma-separated)")
+	fs.BoolVar(&noColor, "no-color", false, "Disable ANSI color output")
+
+	flagArgs, positionals := splitFlagsAndPositionals(args, map[string]bool{
+		"f": true, "format": true, "ignore-key": true,
+	})
+
+	if err := fs.Parse(flagArgs); err != nil {
+		return err
+	}
+	if len(positionals) < 2 {
+		return fmt.Errorf("usage: env-guard diff <left-file> <right-file> [--format text|json|github] [--show-values] [--fail-on-diff]")
+	}
+
+	rep, err := auditor.Diff(positionals[0], positionals[1], auditor.DiffOptions{
+		MaskSecrets: !showValues,
+		IgnoreKeys:  ignoreKeys,
+	})
+	if err != nil {
+		return err
+	}
+
+	fmtType := reporter.Format(strings.ToLower(formatStr))
+	if err := reporter.PrintDiffReport(out, rep, fmtType, noColor); err != nil {
+		return err
+	}
+
+	if failOnDiff && rep.HasDiff {
+		return ErrAuditFailed
+	}
+	return nil
+}
+
 func runSync(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("sync", flag.ContinueOnError)
 	var envPath, schemaPath string
 	var initExample bool
+	var includeOptional bool
 
 	fs.StringVar(&envPath, "env", ".env", "Path to .env file")
 	fs.StringVar(&schemaPath, "schema", ".env.example", "Path to .env.example file")
 	fs.BoolVar(&initExample, "init-example", false, "Generate sanitized .env.example from .env")
+	fs.BoolVar(&includeOptional, "include-optional", false, "Also sync keys marked @optional in schema")
 
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -183,7 +249,9 @@ func runSync(args []string, out io.Writer) error {
 		return nil
 	}
 
-	added, err := auditor.SyncMissingToEnv(envPath, schemaPath)
+	added, err := auditor.SyncMissingToEnvWithOptions(envPath, schemaPath, auditor.SyncOptions{
+		IncludeOptional: includeOptional,
+	})
 	if err != nil {
 		return err
 	}
@@ -272,6 +340,31 @@ OPENAI_API_KEY=your_openai_api_key_here
 	return runCheck([]string{"--schema", schemaFile, "--env", sampleEnv, "--gitignore=false"}, out)
 }
 
+// splitFlagsAndPositionals separates flags from positional arguments so users can place
+// flags before or after file arguments (unlike Go's default flag.FlagSet).
+func splitFlagsAndPositionals(args []string, valueFlags map[string]bool) (flagArgs []string, positionals []string) {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			positionals = append(positionals, args[i+1:]...)
+			break
+		}
+		if !strings.HasPrefix(arg, "-") || arg == "-" {
+			positionals = append(positionals, arg)
+			continue
+		}
+		flagArgs = append(flagArgs, arg)
+		if !strings.Contains(arg, "=") {
+			name := strings.TrimLeft(arg, "-")
+			if valueFlags[name] && i+1 < len(args) {
+				i++
+				flagArgs = append(flagArgs, args[i])
+			}
+		}
+	}
+	return flagArgs, positionals
+}
+
 func discoverEnvTemplates(target string) ([]string, error) {
 	info, err := os.Stat(target)
 	if err != nil {
@@ -309,8 +402,9 @@ func printUsage(out io.Writer) {
 
   USAGE:
     env-guard check [--env .env] [--schema .env.example] [flags]
-    env-guard scan [dir-or-file] [--format text|json|github]
-    env-guard sync [--env .env] [--schema .env.example] [--init-example]
+    env-guard scan [dir-or-file] [--format text|json|github] [--ignore-key KEY]
+    env-guard diff <fileA> <fileB> [--format text|json|github] [--show-values] [--fail-on-diff]
+    env-guard sync [--env .env] [--schema .env.example] [--init-example] [--include-optional]
     env-guard mask [.env]
     env-guard demo
 
@@ -321,6 +415,7 @@ func printUsage(out io.Writer) {
     --allow-empty           Allow empty values unless marked with # @required
     --gitignore             Verify target .env is protected by .gitignore (default true)
     --scan-secrets          Scan schema template for accidentally hardcoded secrets (default true)
+    --ignore-key <keys>     Ignore variable(s) (repeatable or comma-separated)
     -f, --format <fmt>      Output format: text, json, github (default "text")
     --no-color              Disable ANSI color output
 
@@ -329,5 +424,6 @@ func printUsage(out io.Writer) {
     APP_ENV=development     # @type=enum(development,staging,production)
     DATABASE_URL=...        # @required @type=url
     FEATURE_METRICS=false   # @optional @type=bool
+    LEGACY_SECRET=abc       # @env-guard-ignore
 `, reporter.Version)
 }

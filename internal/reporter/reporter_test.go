@@ -66,3 +66,41 @@ func TestPrintAuditReportFormats(t *testing.T) {
 		t.Errorf("expected blank separator line written to io.Writer, got:\n%s", textOut)
 	}
 }
+
+func TestPrintDiffReportFormats(t *testing.T) {
+	rep := &auditor.DiffReport{
+		LeftPath:       ".env.staging",
+		RightPath:      ".env.production",
+		LeftKeys:       3,
+		RightKeys:      3,
+		UnchangedCount: 1,
+		HasDiff:        true,
+		OnlyInLeft:     []auditor.DiffEntry{{Key: "DEBUG_SQL", Line: 2, Value: "true"}},
+		OnlyInRight:    []auditor.DiffEntry{{Key: "CDN_URL", Line: 2, Value: "https://cdn.example.com"}},
+		Changed:        []auditor.DiffChange{{Key: "APP_ENV", LeftLine: 1, RightLine: 1, LeftValue: "staging", RightValue: "production"}},
+	}
+
+	var buf bytes.Buffer
+	if err := PrintDiffReport(&buf, rep, FormatText, true); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "APP_ENV: staging -> production") {
+		t.Errorf("unexpected text diff output:\n%s", buf.String())
+	}
+
+	buf.Reset()
+	if err := PrintDiffReport(&buf, rep, FormatJSON, true); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), `"hasDiff": true`) {
+		t.Errorf("unexpected JSON diff output:\n%s", buf.String())
+	}
+
+	buf.Reset()
+	if err := PrintDiffReport(&buf, rep, FormatGitHub, true); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "::warning file=.env.staging,line=2,title=ONLY_IN_LEFT::") {
+		t.Errorf("unexpected GitHub diff output:\n%s", buf.String())
+	}
+}
