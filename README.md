@@ -4,14 +4,13 @@
 [![CI](https://github.com/adhir2099/env-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/adhir2099/env-guard/actions)
 [![Release](https://img.shields.io/github/v/release/adhir2099/env-guard?color=7c3aed)](https://github.com/adhir2099/env-guard/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-amber.svg)](LICENSE)
-[![Dependencies](https://img.shields.io/badge/dependencies-zero-brightgreen.svg)](#features)
 
-**Zero-dependency `.env` Schema Auditor & Secret Leak Detector CLI written in pure Go.**
+**Zero-dependency `.env` schema auditor, secret-leak scanner, and environment diff CLI written in Go.**
 
-`env-guard` compares your local `.env` against `.env.example`, catches missing or undocumented variables, validates value types (`port`, `url`, `bool`, `int`, `enum`), detects accidentally committed API keys & high-entropy secrets, and verifies `.gitignore` protection—in under **2 milliseconds**.
+`env-guard` compares `.env` files against `.env.example`, catches missing or undocumented keys, validates value types (`port`, `url`, `bool`, `int`, `email`, `json`, `enum`), diffs environments without leaking secrets, scans templates for accidentally committed credentials, and verifies `.gitignore` coverage across repository directories.
 
 ```text
-  env-guard v1.0.1 — Environment & Secret Config Auditor
+  env-guard v1.1.0 — Environment & Secret Config Auditor
   ──────────────────────────────────────────────────────────
   Schema:  .env.example (9 keys)
   Target:  .env (8 keys)
@@ -25,39 +24,40 @@
   [WARN]  UNDOCUMENTED_KEY       (.env:12)
           Variable "DEBUG_LOCAL" is present in .env:12 but undocumented in .env.example
   [WARN]  GITIGNORE_UNPROTECTED  (.gitignore)
-          ".env" is not listed in .gitignore — risk of committing secrets!
+          ".env" is not ignored by .gitignore — risk of committing secrets!
 
   ✗ AUDIT FAILED: 3 error(s), 2 warning(s)
 ```
 
----
-
 ## Features
 
-* **Zero External Dependencies:** Built 100% on the Go standard library. Single static binary on Windows, macOS, and Linux.
-* **Schema Drift Detection:**
-  * Flags **missing variables** in `.env` that are required by `.env.example`.
-  * Flags **empty required variables** (`KEY=`).
-  * Flags **undocumented extra variables** in `.env` that someone forgot to add to `.env.example`.
-  * Flags **duplicate variable definitions** and **syntax errors** with exact line numbers.
-* **Secret & Credential Leak Scanner:**
-  * Built-in signature detection for **OpenAI** (`sk-...`), **Anthropic** (`sk-ant-...`), **AWS** (`AKIA...`), **GitHub PATs** (`ghp_...`, `github_pat_...`), **Stripe** (`sk_live_...`), **Slack** (`xoxb-...` & webhooks), **Google Cloud/Gemini** (`AIza...`), **SendGrid**, **PEM Private Keys**, **Hardcoded JWTs**, and **Database URIs with embedded passwords**.
-  * **Shannon Entropy Analysis** on sensitive variable names (`*_SECRET`, `*_PASSWORD`, `*_TOKEN`, `*_KEY`) with smart placeholder filtering (`changeme`, `your_api_key_here`, `<secret>`, `localhost`) to eliminate false positives.
-* **Comment Pragma Type Validation:**
-  * Annotate `.env.example` with `# @required`, `# @optional`, and `# @type=port|int|bool|url|email|json|enum(dev,staging,prod)`—or let `env-guard` automatically infer types from example values.
-* **`.gitignore` Verification:** Warns if `.env` is missing from `.gitignore`.
-* **Two-Way Sync & Sanitizer (`env-guard sync`):**
-  * `env-guard sync` — Appends missing keys from `.env.example` into `.env` without touching existing values.
-  * `env-guard sync --init-example` — Generates a clean, sanitized `.env.example` from your live `.env` with all secrets automatically replaced by safe placeholders.
-* **CI-Ready Outputs (`--format`):** Supports `text` (ANSI terminal), `json`, and `github` (native GitHub Actions `::error` PR annotations).
-
----
+- **Standard-Library Only:** Built purely on Go's standard library (`go.mod` has zero external dependencies). Ships as a single static binary for Linux, macOS, and Windows.
+- **Schema Drift & Multiline Parsing:**
+  - Supports single-line and multiline quoted values (such as PEM private keys and multiline JSON), `export` prefixes, UTF-8 BOMs, duplicate key detection, and syntax checks.
+  - Flags missing required/standard keys while honoring `# @optional` variables.
+  - Flags empty required values and extra undocumented keys in `.env`.
+- **Environment Diff (`env-guard diff`):**
+  - Compares two `.env` files (e.g. `.env.staging` vs. `.env.production`) and reports keys only in left, only in right, and changed values.
+  - Masks sensitive keys and secret-like values automatically by default (`--show-values` to opt in), with `--fail-on-diff` for CI parity checks.
+- **Secret & Credential Scanner (`env-guard scan`):**
+  - Detects vendor key formats (AWS, Anthropic, OpenAI, GitHub PATs, Stripe, Slack tokens/webhooks, Google/Gemini, SendGrid, PEM private keys, hardcoded JWTs, and database URIs with embedded passwords) plus Shannon entropy heuristics on sensitive variable names.
+  - Ignores common template placeholders (`changeme`, `your_*_here`, `<secret>`, `${VAR}`).
+- **Comment Pragmas & Per-Key Suppression:**
+  - Annotate `.env.example` with `# @required`, `# @optional`, `# @type=port|int|bool|url|email|json|enum(a,b,c)`, or `# @env-guard-ignore` / `# @ignore`.
+  - Pass `--ignore-key KEY1,KEY2` (repeatable) to `check`, `scan`, or `diff`.
+- **Monorepo-Aware `.gitignore` Checks:**
+  - Walks up from the target `.env` directory to the Git repository root, evaluating `.gitignore` files in order including glob patterns and `!` negation rules.
+- **Two-Way Sync & Safe Redaction:**
+  - `env-guard sync` appends missing required/standard keys with safe quoting (`--include-optional` to include optional keys).
+  - `env-guard sync --init-example` generates a sanitized `.env.example` from a live `.env`.
+  - `env-guard mask .env` prints a redacted copy safe for bug reports.
+- **CI Output Formats (`--format`):** `text`, `json`, and `github` (properly escaped GitHub Actions `::error` / `::warning` annotations).
 
 ## Installation
 
-### Prebuilt Binaries (Windows, macOS, Linux — No Go Required)
+### Prebuilt Binaries
 
-Download the latest archive directly from the [GitHub Releases](https://github.com/adhir2099/env-guard/releases/latest) page and extract `env-guard` into your `PATH`.
+Download the latest archive for Linux, macOS, or Windows from [GitHub Releases](https://github.com/adhir2099/env-guard/releases/latest) and place `env-guard` in your `PATH`.
 
 ### Via `go install`
 
@@ -73,49 +73,31 @@ cd env-guard
 go build -o env-guard ./cmd/env-guard
 ```
 
----
-
-## Quick Start
-
-### 1. Audit `.env` Against `.env.example`
+## Usage
 
 ```bash
+# Audit .env against .env.example
 env-guard check
-# or specify custom paths and strict mode:
-env-guard check --env .env.local --schema .env.example --strict
-```
+env-guard check --env .env.local --schema .env.example --strict --ignore-key DEBUG_LOCAL
 
-### 2. Scan a Repository for Leaked Secrets in `.env*` Files
+# Compare staging and production configs (secrets masked by default)
+env-guard diff .env.staging .env.production
+env-guard diff .env.staging .env.production --format json --fail-on-diff
 
-```bash
+# Scan a directory or file for accidentally committed secrets
 env-guard scan .
-```
+env-guard scan .env.example --format github
 
-### 3. Generate a Safe `.env.example` from Your `.env`
-
-Automatically strips real API keys, passwords, and JWT secrets while preserving ports, booleans, and `@type` pragmas:
-
-```bash
-env-guard sync --init-example
-```
-
-### 4. Sync Missing Variables from `.env.example` into `.env`
-
-```bash
+# Sync missing keys into .env (or generate a sanitized .env.example)
 env-guard sync
-```
+env-guard sync --include-optional
+env-guard sync --init-example
 
-### 5. Print a Redacted `.env` Safe for Bug Reports / Slack
-
-```bash
+# Print a redacted copy of .env for issue reports
 env-guard mask .env
 ```
 
----
-
-## Schema Pragma Annotations (`.env.example`)
-
-`env-guard` works out of the box with any standard `.env.example`, and also supports optional comment pragmas for strict schema validation:
+## Schema Pragmas (`.env.example`)
 
 ```dotenv
 # Application
@@ -124,34 +106,41 @@ PORT=8080 # @required @type=port
 APP_URL=https://example.com # @required @type=url
 ENABLE_METRICS=false # @optional @type=bool
 
-# Secrets
+# Secrets & Exceptions
 JWT_SECRET=your_jwt_secret_here # @required
-OPENAI_API_KEY=your_openai_api_key_here # @required
+LEGACY_TEST_TOKEN=fixture_value # @env-guard-ignore
 ```
-
----
 
 ## Using in GitHub Actions CI
 
-Add `env-guard` to your workflow to prevent teammates from committing leaked secrets in `.env.example` or breaking schema syntax, with inline PR annotations:
-
 ```yaml
-- name: Audit .env.example for leaked secrets
+- name: Scan .env templates for leaked secrets
   run: |
-    go install github.com/adhir2099/env-guard/cmd/env-guard@latest
+    go install github.com/adhir2099/env-guard/cmd/env-guard@v1.1.0
     env-guard scan .env.example --format github
 ```
 
----
+## Benchmarks
+
+Measured via `go test -bench=. -benchmem -run='^$' ./...` on Windows (`amd64`, Intel Core i5-11400H, 50-key fixture):
+
+| Benchmark | Time / op | Memory / op | Allocs / op |
+| :--- | ---: | ---: | ---: |
+| `BenchmarkParseReader50Keys` | ~64 µs | 113 KB | 236 |
+| `BenchmarkScanDocument50Keys` | ~40 µs | 2.2 KB | 11 |
+| `BenchmarkAudit50Keys` *(full disk audit)* | ~372 µs | 219 KB | 281 |
 
 ## Running Tests
 
 ```bash
-go test -v ./...
 go vet ./...
+go test -v ./...
+go test -bench=. -benchmem -run='^$' ./...
 ```
 
----
+## Changelog
+
+See [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 

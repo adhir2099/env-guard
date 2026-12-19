@@ -30,7 +30,12 @@ jobs:
       - name: Static analysis (go vet)
         run: go vet ./...
 
-      - name: Run unit & integration tests
+      - name: Run unit & integration tests (race detector on Unix)
+        if: runner.os != 'Windows'
+        run: go test -race -v ./...
+
+      - name: Run unit & integration tests (Windows)
+        if: runner.os == 'Windows'
         run: go test -v ./...
 
       - name: Build CLI binary

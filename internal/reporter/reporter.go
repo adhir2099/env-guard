@@ -11,7 +11,7 @@ import (
 )
 
 // Version is the CLI version string; overridden at build time by GoReleaser ldflags.
-var Version = "1.0.1"
+var Version = "1.1.0"
 
 const (
 	cReset  = "\033[0m"
