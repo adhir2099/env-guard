@@ -33,14 +33,15 @@ var signatureRules = []signatureRule{
 		pattern:     regexp.MustCompile(`\b(A3T[A-Z0-9]|AKIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA|ASIA)[A-Z0-9]{16}\b`),
 	},
 	{
-		id:          "OPENAI_API_KEY",
-		description: "OpenAI API Secret Key detected",
-		pattern:     regexp.MustCompile(`\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}\b`),
-	},
-	{
+		// Must come before OPENAI_API_KEY because sk-ant-api03-... also matches the broader sk-... pattern.
 		id:          "ANTHROPIC_API_KEY",
 		description: "Anthropic Claude API Key detected",
 		pattern:     regexp.MustCompile(`\bsk-ant-api03-[A-Za-z0-9_-]{20,}\b`),
+	},
+	{
+		id:          "OPENAI_API_KEY",
+		description: "OpenAI API Secret Key detected",
+		pattern:     regexp.MustCompile(`\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}\b`),
 	},
 	{
 		id:          "GITHUB_PAT",
@@ -103,9 +104,19 @@ var safePlaceholderSubstrings = []string{
 
 // ScanDocument inspects all entries in a parsed dotenv Document for hardcoded secrets.
 func ScanDocument(doc *dotenv.Document) []Finding {
+	return ScanDocumentWithOptions(doc, nil)
+}
+
+// ScanDocumentWithOptions inspects entries in doc while skipping entries marked with
+// @env-guard-ignore / @ignore or listed in ignoredKeys.
+func ScanDocumentWithOptions(doc *dotenv.Document, ignoredKeys map[string]bool) []Finding {
 	var findings []Finding
 
 	for _, entry := range doc.Entries {
+		if entry.Ignored || ignoredKeys[entry.Key] {
+			continue
+		}
+
 		val := strings.TrimSpace(entry.Value)
 		if val == "" || IsSafePlaceholder(val) {
 			continue
@@ -268,7 +279,9 @@ func ShannonEntropy(s string) float64 {
 
 // MaskString redacts the middle of a string while keeping a short prefix/suffix for identification.
 func MaskString(val string) string {
-	n := len(val)
+	// Collapse newlines for single-line log safety before masking
+	clean := strings.ReplaceAll(strings.ReplaceAll(val, "\r", ""), "\n", "\\n")
+	n := len(clean)
 	if n == 0 {
 		return ""
 	}
@@ -276,7 +289,7 @@ func MaskString(val string) string {
 		return "******"
 	}
 	if n <= 12 {
-		return val[:2] + "****" + val[n-2:]
+		return clean[:2] + "****" + clean[n-2:]
 	}
-	return val[:4] + "****" + val[n-4:]
+	return clean[:4] + "****" + clean[n-4:]
 }

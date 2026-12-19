@@ -18,6 +18,7 @@ type Entry struct {
 	Comment      string   `json:"comment,omitempty"`
 	Required     bool     `json:"required"`
 	Optional     bool     `json:"optional"`
+	Ignored      bool     `json:"ignored,omitempty"`
 	ExpectedType string   `json:"expectedType,omitempty"` // int, port, bool, url, email, json, enum, string
 	EnumValues   []string `json:"enumValues,omitempty"`
 }
@@ -38,11 +39,11 @@ type SyntaxError struct {
 
 // Document represents a parsed .env or .env.example file.
 type Document struct {
-	Path         string             `json:"path"`
-	Entries      []Entry            `json:"entries"`
-	ByKey        map[string]Entry   `json:"-"`
-	Duplicates   []Duplicate        `json:"duplicates,omitempty"`
-	SyntaxErrors []SyntaxError      `json:"syntaxErrors,omitempty"`
+	Path         string           `json:"path"`
+	Entries      []Entry          `json:"entries"`
+	ByKey        map[string]Entry `json:"-"`
+	Duplicates   []Duplicate      `json:"duplicates,omitempty"`
+	SyntaxErrors []SyntaxError    `json:"syntaxErrors,omitempty"`
 }
 
 var (
@@ -60,7 +61,7 @@ func ParseFile(path string) (*Document, error) {
 	return ParseReader(f, path)
 }
 
-// ParseReader parses dotenv content from an io.Reader.
+// ParseReader parses dotenv content from an io.Reader, including multiline quoted values.
 func ParseReader(r io.Reader, sourcePath string) (*Document, error) {
 	doc := &Document{
 		Path:    sourcePath,
@@ -69,12 +70,21 @@ func ParseReader(r io.Reader, sourcePath string) (*Document, error) {
 	}
 
 	scanner := bufio.NewScanner(r)
-	lineNum := 0
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+
+	var lines []string
+	for scanner.Scan() {
+		lines = append(lines, scanner.Text())
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("scan %s: %w", sourcePath, err)
+	}
+
 	var pendingComment strings.Builder
 
-	for scanner.Scan() {
-		lineNum++
-		rawLine := scanner.Text()
+	for idx := 0; idx < len(lines); idx++ {
+		lineNum := idx + 1
+		rawLine := lines[idx]
 		trimmed := strings.TrimSpace(rawLine)
 
 		// Strip UTF-8 BOM on line 1 if present
@@ -124,8 +134,9 @@ func ParseReader(r io.Reader, sourcePath string) (*Document, error) {
 			continue
 		}
 
-		rawVal := strings.TrimSpace(work[eqIdx+1:])
-		val, inlineComment, quoted, synErr := parseValueAndComment(rawVal)
+		rawVal := strings.TrimLeft(work[eqIdx+1:], " \t")
+		val, inlineComment, quoted, synErr, consumed := parseValueMultiline(rawVal, lines, idx)
+		idx += consumed
 		if synErr != "" {
 			doc.SyntaxErrors = append(doc.SyntaxErrors, SyntaxError{
 				Line:    lineNum,
@@ -157,60 +168,69 @@ func ParseReader(r io.Reader, sourcePath string) (*Document, error) {
 		doc.Entries = append(doc.Entries, entry)
 	}
 
-	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("scan %s: %w", sourcePath, err)
-	}
-
 	return doc, nil
 }
 
-func parseValueAndComment(raw string) (val string, comment string, quoted bool, synErr string) {
+// parseValueMultiline parses single-line or multiline quoted values as well as unquoted values.
+// It returns extra lines consumed beyond startIdx.
+func parseValueMultiline(raw string, lines []string, startIdx int) (val string, comment string, quoted bool, synErr string, consumed int) {
 	if raw == "" {
-		return "", "", false, ""
+		return "", "", false, "", 0
 	}
 
 	if raw[0] == '"' || raw[0] == '\'' {
 		quoteChar := raw[0]
 		var out strings.Builder
 		escaped := false
-		closedIdx := -1
 
-		for i := 1; i < len(raw); i++ {
-			ch := raw[i]
-			if escaped {
-				switch ch {
-				case 'n':
-					out.WriteByte('\n')
-				case 'r':
-					out.WriteByte('\r')
-				case 't':
-					out.WriteByte('\t')
-				default:
-					out.WriteByte(ch)
+		scanSegment := func(seg string) (closed bool, rest string) {
+			for i := 0; i < len(seg); i++ {
+				ch := seg[i]
+				if escaped {
+					switch ch {
+					case 'n':
+						out.WriteByte('\n')
+					case 'r':
+						out.WriteByte('\r')
+					case 't':
+						out.WriteByte('\t')
+					default:
+						out.WriteByte(ch)
+					}
+					escaped = false
+					continue
 				}
-				escaped = false
-				continue
+				if ch == '\\' && quoteChar == '"' {
+					escaped = true
+					continue
+				}
+				if ch == quoteChar {
+					return true, seg[i+1:]
+				}
+				out.WriteByte(ch)
 			}
-			if ch == '\\' && quoteChar == '"' {
-				escaped = true
-				continue
-			}
-			if ch == quoteChar {
-				closedIdx = i
-				break
-			}
-			out.WriteByte(ch)
+			return false, ""
 		}
 
-		if closedIdx == -1 {
-			return out.String(), "", true, "unclosed quote in value"
+		closed, rest := scanSegment(raw[1:])
+		curIdx := startIdx
+		for !closed && curIdx+1 < len(lines) {
+			out.WriteByte('\n')
+			curIdx++
+			closed, rest = scanSegment(lines[curIdx])
 		}
 
-		rest := strings.TrimSpace(raw[closedIdx+1:])
+		if !closed {
+			return out.String(), "", true, "unclosed quote in value", curIdx - startIdx
+		}
+
+		rest = strings.TrimSpace(rest)
 		if strings.HasPrefix(rest, "#") {
 			comment = strings.TrimSpace(strings.TrimPrefix(rest, "#"))
+		} else if rest != "" {
+			synErr = fmt.Sprintf("unexpected trailing characters %q after closing quote", rest)
 		}
-		return out.String(), comment, true, ""
+		return out.String(), comment, true, synErr, curIdx - startIdx
 	}
 
 	// Unquoted value: check for inline `#` comment preceded by whitespace
@@ -218,11 +238,11 @@ func parseValueAndComment(raw string) (val string, comment string, quoted bool, 
 		if raw[i] == '#' && (i == 0 || raw[i-1] == ' ' || raw[i-1] == '\t') {
 			val = strings.TrimSpace(raw[:i])
 			comment = strings.TrimSpace(raw[i+1:])
-			return val, comment, false, ""
+			return val, comment, false, "", 0
 		}
 	}
 
-	return strings.TrimSpace(raw), "", false, ""
+	return strings.TrimSpace(raw), "", false, "", 0
 }
 
 func applyPragmas(e *Entry) {
@@ -236,6 +256,9 @@ func applyPragmas(e *Entry) {
 	if strings.Contains(lower, "@optional") {
 		e.Optional = true
 	}
+	if strings.Contains(lower, "@env-guard-ignore") || strings.Contains(lower, "@ignore") {
+		e.Ignored = true
+	}
 	if m := typePragmaRe.FindStringSubmatch(e.Comment); len(m) >= 2 {
 		e.ExpectedType = strings.ToLower(m[1])
 		if len(m) >= 3 && m[2] != "" {
@@ -247,4 +270,48 @@ func applyPragmas(e *Entry) {
 			}
 		}
 	}
+}
+
+// FormatValue serializes an environment variable value so it round-trips safely through ParseReader.
+// Values containing whitespace, '#', quotes, backslashes, or control characters are double-quoted and escaped.
+func FormatValue(val string) string {
+	if val == "" {
+		return ""
+	}
+	needsQuotes := strings.TrimSpace(val) != val
+	if !needsQuotes {
+		for i := 0; i < len(val); i++ {
+			switch val[i] {
+			case ' ', '\t', '\n', '\r', '#', '"', '\'', '\\':
+				needsQuotes = true
+			}
+			if needsQuotes {
+				break
+			}
+		}
+	}
+	if !needsQuotes {
+		return val
+	}
+
+	var b strings.Builder
+	b.WriteByte('"')
+	for i := 0; i < len(val); i++ {
+		switch val[i] {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		case '\t':
+			b.WriteString(`\t`)
+		default:
+			b.WriteByte(val[i])
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
 }
